@@ -29,6 +29,8 @@ LR_OPTIONS_DYNAMIC_ROUTING_VRF_ID = 'dynamic-routing-vrf-id'
 LR_OPTIONS_DYNAMIC_ROUTING_REDISTRIBUTE_LOCAL = (
     'dynamic-routing-redistribute-local-only')
 
+LR_BGP_TO_CHASSIS_POLICY_PRIORITY = 10
+
 HA_CHASSIS_GROUP_PRIORITY = 10
 
 CHASSIS_BGP_BRIDGES_EXT_ID_KEY = 'neutron-bgp-bridges'
@@ -56,6 +58,7 @@ class Action(Enum):
 
 
 class BGPReconcilerResource(Enum):
+    CHASSIS = 'chassis'
     CHASSIS_BGP_BRIDGES = 'bgp-bridges'
     PROVIDER_SWITCH = 'provider-switch'
     GATEWAY_IP = 'gateway-ip'

@@ -13,6 +13,8 @@
 #    License for the specific language governing permissions and limitations
 #    under the License.
 
+import threading
+
 from oslo_log import log
 
 from neutron.conf.plugins.ml2.drivers.ovn import ovn_conf
@@ -36,8 +38,21 @@ class BGPTopologyReconciler:
                     self.reconcile_provider_switch,
                 constants.BGPReconcilerResource.GATEWAY_IP:
                     self.reconcile_gateway_ip,
+                constants.BGPReconcilerResource.CHASSIS:
+                    self.reconcile_chassis,
+            },
+            constants.Action.DELETE: {
+                constants.BGPReconcilerResource.PROVIDER_SWITCH:
+                    self.delete_provider_switch,
+                constants.BGPReconcilerResource.CHASSIS:
+                    self.delete_chassis,
             },
         }
+        self.nb_api = None
+        self.sb_api = None
+        self._started = threading.Event()
+
+    def start(self):
         self.nb_api = ovn.OvnNbIdl(
             ovn_conf.get_ovn_nb_connection(),
             self.nb_events).start(
@@ -46,15 +61,18 @@ class BGPTopologyReconciler:
             ovn_conf.get_ovn_sb_connection(),
             self.sb_events).start(
                 timeout=ovn_conf.get_ovn_ovsdb_timeout())
+        self._started.set()
+        LOG.info("BGP topology reconciler started")
 
     def stop(self):
-        self.nb_api.stop()
-        self.sb_api.stop()
+        if self._started.is_set():
+            self.nb_api.stop()
+            self.sb_api.stop()
 
     @property
     def nb_events(self):
         return [
-            events.ProviderSwitchCreatedEvent(self),
+            events.ProviderSwitchEvent(self),
             events.GatewayIPCreatedEvent(self),
             events.GatewayIPUpdatedEvent(self),
         ]
@@ -63,9 +81,14 @@ class BGPTopologyReconciler:
     def sb_events(self):
         return [
             events.BGPChassisBridgesUpdateEvent(self),
+            events.BGPChassisEvent(self),
         ]
 
     def full_sync(self):
+        if not self._started.is_set():
+            LOG.info("Waiting for BGP topology reconciler to start")
+            self._started.wait()
+            LOG.info("BGP topology reconciler is ready")
         if self.nb_api.ovsdb_connection.idl.has_lock:
             LOG.info("Full BGP topology synchronization started")
             # First make sure all chassis are indexed
@@ -102,4 +125,32 @@ class BGPTopologyReconciler:
         commands.ReconcileGatewayIPCommand(
             self.nb_api,
             dhcp_opt,
+        ).execute(check_error=True)
+
+    def delete_provider_switch(self, switch):
+        commands.DeleteNeutronSwitchCommand(
+            self.nb_api,
+            switch,
+        ).execute(check_error=True)
+
+    def reconcile_chassis(self, chassis):
+        LOG.info("Reconciling chassis %s", chassis.name)
+        commands.ReconcileChassisCommand(
+            self.nb_api,
+            chassis,
+        ).execute(check_error=True)
+
+    def delete_chassis(self, chassis):
+        LOG.info("Deleting chassis %s", chassis.name)
+        commands.DeleteChassisCommand(
+            self.nb_api,
+            chassis,
+        ).execute(check_error=True)
+
+        # The HA Chassis Group cannot be deleted in the same transaction as
+        # the LRP that references it, we need to delete it in a subsequent
+        # transaction.
+        commands.HaChassisGroupDelCommand(
+            self.nb_api,
+            chassis,
         ).execute(check_error=True)

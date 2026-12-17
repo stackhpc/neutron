@@ -672,20 +672,23 @@ class ReconcileGatewayIPCommandTestCase(bgp.BaseBgpNbIdlTestCase):
             f'neutron-{net_id}')
         lrp_name = helpers.get_lrp_name(
             self.main_router_name, interconnect_name)
-        self.nb_api.ls_add(interconnect_name).execute(check_error=True)
         lsp_name = helpers.get_lsp_name(
             interconnect_name, self.main_router_name)
-        self.nb_api.lrp_add(
-            self.main_router_name, lrp_name,
-            mac=helpers.get_mac_address_from_lrp_name(lrp_name),
-            networks=[],
-        ).execute(check_error=True)
-        self.nb_api.lsp_add(
-            interconnect_name, lsp_name,
-            type='router',
-            addresses=['router'],
-            options={'router-port': lrp_name},
-        ).execute(check_error=True)
+
+        with self.nb_api.transaction(check_error=True) as txn:
+            txn.add(self.nb_api.ls_add(interconnect_name))
+            txn.add(self.nb_api.lrp_add(
+                self.main_router_name, lrp_name,
+                mac=helpers.get_mac_address_from_lrp_name(lrp_name),
+                networks=[],
+            ))
+            txn.add(self.nb_api.lsp_add(
+                interconnect_name, lsp_name,
+                type='router',
+                addresses=['router'],
+                options={'router-port': lrp_name},
+            ))
+
         return lrp_name
 
     def test_reconcile_gateway_ip_configures_correct_ip_on_lrp(self):
@@ -1305,6 +1308,240 @@ class ReconcileChassisCommandTestCase(bgp.BaseBgpTestCase):
         )
 
 
+class _BaseDeleteChassisTestCase(bgp.BaseBgpTestCase):
+    def setUp(self):
+        super().setUp()
+        self.main_router_name = _get_unique_name()
+        cfg.CONF.set_override('main_router_name', self.main_router_name, 'bgp')
+        commands.ReconcileMainRouterCommand(self.nb_api).execute(
+            check_error=True)
+
+    def _create_chassis(self, network_names, ip='172.24.4.1'):
+        chassis_name = _get_unique_name("chassis")
+        ext_ids = {
+            constants.CHASSIS_BGP_BRIDGES_EXT_ID_KEY:
+                ','.join(network_names),
+        }
+        chassis = self.add_fake_chassis(
+            chassis_name, ip, external_ids=ext_ids)
+        commands.ReconcileChassisCommand(
+            self.nb_api, chassis).execute(check_error=True)
+        return chassis
+
+
+class DeleteChassisPeerCommandTestCase(_BaseDeleteChassisTestCase):
+    def _assert_peer_resources_exist(self, chassis, network_name):
+        chassis_router_name = helpers.get_chassis_router_name(chassis.name)
+        switch_name = helpers.get_chassis_peer_switch_name(
+            chassis.name, network_name)
+        lrp_name = helpers.get_lrp_name(chassis_router_name, switch_name)
+
+        self.nb_api.ls_get(switch_name).execute(check_error=True)
+        self.nb_api.lrp_get(lrp_name).execute(check_error=True)
+
+        router = self.nb_api.lr_get(chassis_router_name).execute(
+            check_error=True)
+        match = f'inport=="{lrp_name}"'
+        found = any(
+            p.match == match and
+            p.priority == constants.LR_BGP_TO_CHASSIS_POLICY_PRIORITY
+            for p in router.policies
+        )
+        self.assertTrue(found, "Policy for peer %s not found" % network_name)
+
+    def _assert_peer_resources_gone(
+            self, chassis, network_name, missing_router=False):
+        chassis_router_name = helpers.get_chassis_router_name(chassis.name)
+        switch_name = helpers.get_chassis_peer_switch_name(
+            chassis.name, network_name)
+        lrp_name = helpers.get_lrp_name(chassis_router_name, switch_name)
+
+        try:
+            self.nb_api.ls_get(switch_name).execute(check_error=True)
+            self.fail("Peer switch %s should not exist" % switch_name)
+        except idlutils.RowNotFound:
+            pass
+
+        try:
+            self.nb_api.lrp_get(lrp_name).execute(check_error=True)
+            self.fail("Peer LRP %s should not exist" % lrp_name)
+        except idlutils.RowNotFound:
+            pass
+
+        # The chassis router should not be removed
+        try:
+            router = self.nb_api.lr_get(chassis_router_name).execute(
+                check_error=True)
+        except idlutils.RowNotFound:
+            if missing_router:
+                return
+            self.fail("Chassis router %s should exist" % chassis_router_name)
+
+        match = f'inport=="{lrp_name}"'
+        found = any(
+            p.match == match and
+            p.priority == constants.LR_BGP_TO_CHASSIS_POLICY_PRIORITY
+            for p in router.policies
+        )
+        self.assertFalse(
+            found, "Policy for peer %s should not exist" % network_name)
+
+    @bgp.requires_ovn_version_with_bgp()
+    def test_delete_peer_removes_resources(self):
+        chassis = self._create_chassis(["bgp1", "bgp2"])
+
+        self._assert_peer_resources_exist(chassis, "bgp1")
+        self._assert_peer_resources_exist(chassis, "bgp2")
+
+        commands.DeleteChassisPeerCommand(
+            self.nb_api, chassis, "bgp1").execute(check_error=True)
+
+        self._assert_peer_resources_gone(chassis, "bgp1")
+        self._assert_peer_resources_exist(chassis, "bgp2")
+
+    @bgp.requires_ovn_version_with_bgp()
+    def test_delete_peer_idempotent(self):
+        chassis = self._create_chassis(["bgp1"])
+
+        commands.DeleteChassisPeerCommand(
+            self.nb_api, chassis, "bgp1").execute(check_error=True)
+        commands.DeleteChassisPeerCommand(
+            self.nb_api, chassis, "bgp1").execute(check_error=True)
+
+        self._assert_peer_resources_gone(chassis, "bgp1")
+
+    @bgp.requires_ovn_version_with_bgp()
+    def test_delete_peer_when_router_missing(self):
+        chassis = self._create_chassis(["bgp1"])
+
+        chassis_router_name = helpers.get_chassis_router_name(chassis.name)
+        self.nb_api.lr_del(chassis_router_name).execute(check_error=True)
+
+        commands.DeleteChassisPeerCommand(
+            self.nb_api, chassis, "bgp1").execute(check_error=True)
+
+        self._assert_peer_resources_gone(chassis, "bgp1", missing_router=True)
+
+
+class DeleteChassisCommandTestCase(_BaseDeleteChassisTestCase):
+    def _assert_row_gone(self, table, name):
+        try:
+            self.nb_api.lookup(table, name)
+            self.fail("%s %s should not exist" % (table, name))
+        except idlutils.RowNotFound:
+            pass
+
+    def _assert_chassis_gone(self, chassis, peers):
+        chassis_router_name = helpers.get_chassis_router_name(
+            chassis.name)
+
+        self._assert_row_gone('Logical_Router', chassis_router_name)
+
+        hcg_name = helpers.get_hcg_name(chassis.name)
+        hcg = self.nb_api.lookup('HA_Chassis_Group', hcg_name)
+        self.assertEqual([], list(hcg.ha_chassis))
+
+        for lrp_name in [
+            helpers.get_lrp_name(
+                self.main_router_name, chassis_router_name),
+            helpers.get_lrp_name(
+                chassis_router_name, self.main_router_name),
+        ]:
+            self._assert_row_gone('Logical_Router_Port', lrp_name)
+
+        for peer in peers:
+            sw_name = helpers.get_chassis_peer_switch_name(
+                chassis.name, peer)
+            self._assert_row_gone('Logical_Switch', sw_name)
+
+    def _assert_no_main_router_policies_for_chassis(self, chassis):
+        chassis_router_name = helpers.get_chassis_router_name(
+            chassis.name)
+        lrp_main = helpers.get_lrp_name(
+            self.main_router_name, chassis_router_name)
+        chassis_resident = (
+            f'is_chassis_resident("cr-{lrp_main}")')
+
+        policies = self.nb_api.lr_policy_list(
+            self.main_router_name).execute(check_error=True)
+        for policy in policies:
+            if chassis_resident in policy.match:
+                self.fail(
+                    "Policy %r should not exist" % policy.match)
+
+    def _create_provider_switch(self, network_name):
+        net_id = uuidutils.generate_uuid()
+        ls_name = f'neutron-{net_id}'
+        with self.nb_api.transaction(check_error=True) as txn:
+            txn.add(self.nb_api.ls_add(ls_name))
+            txn.add(self.nb_api.lsp_add(
+                ls_name, f'{ls_name}-localnet',
+                type='localnet',
+                options={'network_name': network_name},
+                addresses=['unknown'],
+            ))
+        n_switch = self.nb_api.ls_get(ls_name).execute(
+            check_error=True)
+        commands.ReconcileNeutronSwitchCommand(
+            self.nb_api, n_switch).execute(check_error=True)
+        return n_switch
+
+    @bgp.requires_ovn_version_with_bgp()
+    def test_delete_chassis(self):
+        peers = ["bgp1", "bgp2"]
+        chassis = self._create_chassis(peers)
+
+        commands.DeleteChassisCommand(
+            self.nb_api, chassis).execute(check_error=True)
+
+        self._assert_chassis_gone(chassis, peers)
+        self._assert_no_main_router_policies_for_chassis(chassis)
+
+    @bgp.requires_ovn_version_with_bgp()
+    def test_delete_chassis_idempotent(self):
+        chassis = self._create_chassis(["bgp1"])
+
+        commands.DeleteChassisCommand(
+            self.nb_api, chassis).execute(check_error=True)
+        commands.DeleteChassisCommand(
+            self.nb_api, chassis).execute(check_error=True)
+
+        self._assert_chassis_gone(chassis, ["bgp1"])
+        self._assert_no_main_router_policies_for_chassis(chassis)
+
+    @bgp.requires_ovn_version_with_bgp()
+    def test_delete_chassis_with_provider_switch_policies(self):
+        peers = ["bgp1"]
+        chassis = self._create_chassis(peers)
+        self._create_provider_switch('physnet1')
+
+        main_router = self.nb_api.lr_get(
+            self.main_router_name).execute(check_error=True)
+        self.assertTrue(main_router.policies)
+
+        commands.DeleteChassisCommand(
+            self.nb_api, chassis).execute(check_error=True)
+
+        self._assert_chassis_gone(chassis, peers)
+        self._assert_no_main_router_policies_for_chassis(chassis)
+
+    @bgp.requires_ovn_version_with_bgp()
+    def test_delete_one_chassis_keeps_other(self):
+        chassis1 = self._create_chassis(["bgp1"], ip='172.24.4.1')
+        chassis2 = self._create_chassis(["bgp2"], ip='172.24.4.2')
+
+        commands.DeleteChassisCommand(
+            self.nb_api, chassis1).execute(check_error=True)
+
+        self._assert_chassis_gone(chassis1, ["bgp1"])
+        self._assert_no_main_router_policies_for_chassis(chassis1)
+
+        chassis2_router = helpers.get_chassis_router_name(
+            chassis2.name)
+        self.nb_api.lr_get(chassis2_router).execute(
+            check_error=True)
+
+
 class BgpNbIdlWithChassisBase(bgp.BaseBgpNbIdlTestCase):
     def _create_chassis_lrp(self):
         chassis_router_name = _get_unique_name('chassis-lr')
@@ -1340,7 +1577,8 @@ class BgpNbIdlWithChassisBase(bgp.BaseBgpNbIdlTestCase):
             check_error=True)
         interconnect_policies = [
             p for p in policies
-            if interconnect_lrp_name in p.match and p.priority == 10]
+            if interconnect_lrp_name in p.match and
+            p.priority == constants.LR_BGP_TO_CHASSIS_POLICY_PRIORITY]
         self.assertEqual(
             len(chassis_lrps), len(interconnect_policies),
             "Expected %d policies for chassis LRPs, got %d" % (
@@ -1390,8 +1628,6 @@ class _BaseNeutronSwitchCommandTestCase(BgpNbIdlWithChassisBase):
 
         return ls.result
 
-
-class ReconcileNeutronSwitchCommandTestCase(_BaseNeutronSwitchCommandTestCase):
     def _validate_neutron_switch_dead_connection(self, n_switch):
         lrp_name = helpers.get_lrp_name(self.main_router_name, n_switch.name)
         lsp_name = helpers.get_lsp_name(n_switch.name, self.main_router_name)
@@ -1442,6 +1678,8 @@ class ReconcileNeutronSwitchCommandTestCase(_BaseNeutronSwitchCommandTestCase):
 
         return lrp
 
+
+class ReconcileNeutronSwitchCommandTestCase(_BaseNeutronSwitchCommandTestCase):
     @bgp.requires_ovn_version_with_bgp()
     def test_reconcile_neutron_switch_basic(self):
         network_name = 'provider-net'
@@ -1521,6 +1759,114 @@ class ReconcileNeutronSwitchCommandTestCase(_BaseNeutronSwitchCommandTestCase):
             commands.ReconcileNeutronSwitchCommand,
             self.nb_api, n_switch
         )
+
+
+class DeleteNeutronSwitchCommandTestCase(_BaseNeutronSwitchCommandTestCase):
+    def _assert_interconnect_switch_gone(self, n_switch_name):
+        try:
+            self.nb_api.ls_get(n_switch_name).execute(check_error=True)
+            self.fail("Logical switch %s should not exist" % n_switch_name)
+        except idlutils.RowNotFound:
+            pass
+
+    def _assert_lrp_gone(self, lrp_name):
+        try:
+            self.nb_api.lrp_get(lrp_name).execute(check_error=True)
+            self.fail("LRP %s should not exist" % lrp_name)
+        except idlutils.RowNotFound:
+            pass
+
+    def _assert_main_router_policy_for_neutron_switch_gone(
+            self, interconnect_switch_name, n_switch_name):
+        main_router_name = bgp_config.get_main_router_name()
+        expected_match = (
+            'inport=="%s" && is_chassis_resident("cr-%s")' % (
+                interconnect_switch_name, n_switch_name))
+        policies = self.nb_api.lr_policy_list(
+            main_router_name).execute(check_error=True)
+        for policy in policies:
+            if (policy.match == expected_match and
+                    policy.priority ==
+                        constants.LR_BGP_TO_CHASSIS_POLICY_PRIORITY):
+                self.fail(
+                    "Policy with match %r should not exist after delete" % (
+                        expected_match,))
+
+    def _assert_resources_exist(self, n_switch, network_name, gw_ips):
+        self._validate_neutron_switch_dead_connection(n_switch)
+        self._validate_interconnect_switch_created(n_switch, network_name)
+        self._validate_interconnect_switch_connection(n_switch, gw_ips)
+
+    @bgp.requires_ovn_version_with_bgp()
+    def test_delete_neutron_switch_removes_resources(self):
+        network_name = 'provider-net'
+        subnets = [
+            self.Subnet(cidr='192.168.1.0/24', gateway_ip='192.168.1.1'),
+        ]
+        n_switch = self._create_neutron_switch_with_localnet(
+            network_name, subnets)
+
+        commands.ReconcileNeutronSwitchCommand(
+            self.nb_api, n_switch).execute(check_error=True)
+        self._assert_resources_exist(
+            n_switch, network_name, ['192.168.1.1/24'])
+
+        commands.DeleteNeutronSwitchCommand(
+            self.nb_api, n_switch).execute(check_error=True)
+
+        self._assert_interconnect_switch_gone(
+            helpers.get_provider_interconnect_switch_name(n_switch.name))
+        router_to_ic_lrp = helpers.get_lrp_name(
+            self.main_router_name,
+            helpers.get_provider_interconnect_switch_name(n_switch.name))
+        router_to_n_switch_lrp = helpers.get_lrp_name(
+            self.main_router_name, n_switch.name)
+        self._assert_lrp_gone(router_to_ic_lrp)
+        self._assert_lrp_gone(router_to_n_switch_lrp)
+        self._assert_main_router_policy_for_neutron_switch_gone(
+            helpers.get_provider_interconnect_switch_name(n_switch.name),
+            n_switch.name)
+
+    @bgp.requires_ovn_version_with_bgp()
+    def test_delete_neutron_switch_removes_only_relevant_resources(self):
+        network_name_to_delete = 'net-to-delete'
+        network_name_to_keep = 'net-to-keep'
+
+        n_switch_to_delete = self._create_neutron_switch_with_localnet(
+            network_name_to_delete, [
+                self.Subnet(cidr='192.168.1.0/24', gateway_ip='192.168.1.1')])
+        n_switch_to_keep = self._create_neutron_switch_with_localnet(
+            network_name_to_keep, [
+                self.Subnet(cidr='192.168.2.0/24', gateway_ip='192.168.2.1')])
+
+        for switch in [n_switch_to_delete, n_switch_to_keep]:
+            commands.ReconcileNeutronSwitchCommand(
+                self.nb_api, switch).execute(check_error=True)
+
+        self._assert_resources_exist(n_switch_to_delete,
+                                     network_name_to_delete,
+                                     ['192.168.1.1/24'])
+        self._assert_resources_exist(
+            n_switch_to_keep, network_name_to_keep, ['192.168.2.1/24'])
+
+        commands.DeleteNeutronSwitchCommand(
+            self.nb_api, n_switch_to_delete).execute(check_error=True)
+
+        interconnect_name = helpers.get_provider_interconnect_switch_name(
+            n_switch_to_delete.name)
+        router_to_ic_lrp = helpers.get_lrp_name(
+            self.main_router_name, interconnect_name)
+        router_to_n_switch_lrp = helpers.get_lrp_name(
+            self.main_router_name, n_switch_to_delete.name)
+
+        self._assert_interconnect_switch_gone(interconnect_name)
+        self._assert_lrp_gone(router_to_ic_lrp)
+        self._assert_lrp_gone(router_to_n_switch_lrp)
+        self._assert_main_router_policy_for_neutron_switch_gone(
+            interconnect_name, n_switch_to_delete.name)
+
+        self._assert_resources_exist(n_switch_to_keep, network_name_to_keep,
+                                     ['192.168.2.1/24'])
 
 
 class ReconcileMainRouterPoliciesCommandTestCase(BgpNbIdlWithChassisBase):
